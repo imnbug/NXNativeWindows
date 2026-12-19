@@ -4495,6 +4495,65 @@ void arena_begin(void) {
     uint64_t done = g_done;   // read as the submission start does (its allocator and visibility ring)
     for (NSUInteger i = g_arenas.count; i-- > 0;) { NvArena *a = g_arenas[i];
         if (a->fence && a->fence <= done && a->len > ARENA_KEEP && g_fence > a->fence + ARENA_IDLE) { res_remove(a->buf); [g_arenas removeObjectAtIndex:i]; } }
+
+    // SOTM: optional budget for completed, reusable arenas.
+    static int configured;
+    static uint64_t budget, next_check, next_report;
+    static uint64_t trimmed_bytes, trimmed_count;
+
+    if (!configured) {
+        const char *e = getenv("DM_NVN_ARENA_CACHE_MB");
+        uint64_t mb = e ? strtoull(e, NULL, 10) : 256;
+        budget = mb <= 8192 ? mb << 20 : 256ull << 20;
+        configured = 1;
+        MLOG("arena cache: budget %llu MiB (0 = unlimited)",
+             (unsigned long long)(budget >> 20));
+    }
+
+    if (g_fence < next_check) return;
+    next_check = g_fence + 60;
+
+    @autoreleasepool {
+        uint64_t ready = 0, pending = 0;
+
+        for (NvArena *a in g_arenas) {
+            if (a->fence && a->fence <= done)
+                ready += a->len;
+            else
+                pending += a->len;
+        }
+
+        if (budget && ready > budget) {
+            for (NSUInteger i = 0;
+                 i < g_arenas.count && ready > budget;) {
+                NvArena *a = g_arenas[i];
+
+                if (a->fence && a->fence <= done &&
+                    g_fence > a->fence &&
+                    g_fence - a->fence > ARENA_IDLE) {
+                    ready -= a->len;
+                    trimmed_bytes += a->len;
+                    trimmed_count++;
+                    res_remove(a->buf);
+                    [g_arenas removeObjectAtIndex:i];
+                } else {
+                    i++;
+                }
+            }
+        }
+
+        if (g_fence >= next_report) {
+            next_report = g_fence + 300;
+            MLOG("arena cache: ready %llu MiB, pending %llu MiB, "
+                 "blocks %lu, created %llu, trimmed %llu blocks / %llu MiB",
+                 (unsigned long long)(ready >> 20),
+                 (unsigned long long)(pending >> 20),
+                 (unsigned long)g_arenas.count,
+                 (unsigned long long)g_arena_made,
+                 (unsigned long long)trimmed_count,
+                 (unsigned long long)(trimmed_bytes >> 20));
+        }
+    }
 }
 void arena_commit(uint64_t fence) { for (NvArena *a in g_sub_arenas) { a->fence = fence; [g_arenas addObject:a]; } [g_sub_arenas removeAllObjects]; g_cur_arena = nil; }
 // An unqualified id * out-parameter is __autoreleasing under ARC; __strong avoids autoreleasing the arena buffer at every allocation.

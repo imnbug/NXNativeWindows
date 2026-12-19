@@ -47,3 +47,6 @@ app_pool	0x80000000
 # address regions: 2026-12-17, not checked (no Mac host on this PC)
 
 game_args	-SwitchVirtualAddressSpaceSize=3072
+
+# Experimental 60 FPS support
+fps_target	60

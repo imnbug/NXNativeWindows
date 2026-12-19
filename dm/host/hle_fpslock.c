@@ -63,6 +63,12 @@ static const struct { const char *build, *what; uint64_t ptr_off; uint32_t field
     // started; the limiter (main+0x7a3e70) runs jobs or sleeps until 33.333 ms have passed, the float at main+0x13c94dc (read only there, at main+0x7a3ea8 and main+0x7a3f18), and the game
     // steps by the time that really passed. The game asks for present interval 2 too, which the profile's present_interval display ignores; both are needed
     { "79e5950ffa85acf63e28c9aec051eac2", "NLG frame limiter target", 0, 0x13c94dc, MS_F32, 1 },
+
+    // Secret of the Mimic 1.0.0, UE4.27.
+    // t.MaxFPS registered at main+0x3bf4b04.
+    // rhi.SyncInterval registered at main+0x29c8620.
+    { "196339c0bade07c3b11aa8c2646d8183", "Unreal t.MaxFPS", 0x64fe0d8 + 0x10, 0, FPS_F32, 2 },
+    { "196339c0bade07c3b11aa8c2646d8183", "Unreal rhi.SyncInterval", 0x63b72b8 + 0x10, 0, VSYNCS_I32, 2 },
 };
 #define NLOCKS ((int)(sizeof k_locks / sizeof k_locks[0]))
 

@@ -14,6 +14,9 @@
 //   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad, the next player 2, and so on up to 8; see "Physical controllers" below.
 //   Shaking the phone shakes the controller (DM_BTN_SHAKE: its six-axis sensor, hle_hid.c), whichever controls are in use; see "Shaking the phone" below.
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#include <math.h>
+#include <stdlib.h>
 #import <GameController/GameController.h>
 #import <CoreMotion/CoreMotion.h>
 #import <CoreText/CoreText.h>
@@ -29,7 +32,7 @@
 #include <stdatomic.h>
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
-enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_SWAP, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
+enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_SWAP, C_GAME, C_GRAB };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_touch_btn, g_shake_btn;
@@ -131,6 +134,23 @@ static void pads_start(void);   // Physical controllers, below
     UITouch *_stick[2]; CGPoint _stickNow[2];      // the touch holding each stick and where it is now (0 left, 1 right)
     CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
     uint64_t _faceBits, _dpadBits, _btnBits;
+
+    // SOTM_TOUCH_PATCH
+    BOOL _sotm, _sprintActive, _sprintPending;
+    BOOL _sprintLockout;
+    uint64_t _sprintGeneration;
+    int _sprintButton, _crouchButton;
+
+    // SOTM_RELATIVE_LOOK_V1
+    BOOL _relativeLook;
+    CADisplayLink *_lookLink;
+    CGPoint _lookDelta;
+    CFTimeInterval _lookLastTick;
+    CGFloat _lookSens, _lookYRatio;
+    CGFloat _lookAntiDeadzone, _lookGrabScale;
+    CGFloat _lookJitter;
+    int _lookHz;
+    int32_t _lookRX, _lookRY;
     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
     CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
     CAShapeLayer *_ring, *_knob;                   // the left stick (the right one is not drawn)
@@ -158,9 +178,57 @@ static CATextLayer *label(CALayer *parent, NSString *s) {
 }
 static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   // keys shown only in the 3D layout
 
+static double look_env(const char *key, double def,
+                       double lo, double hi) {
+    const char *e = getenv(key);
+    if (!e || !*e) return def;
+    char *end = NULL;
+    double v = strtod(e, &end);
+    if (end == e || *end || !isfinite(v)) return def;
+    return fmax(lo, fmin(hi, v));
+}
+
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+        NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+        NSString *sotmID = @"org.nxnativewindows.01000d60248d6000";
+        const char *st = getenv("DM_SOTM_TOUCH");
+        _sotm = st ? atoi(st) != 0 :
+            ([bid isEqualToString:sotmID] ||
+             [bid hasPrefix:[sotmID stringByAppendingString:@"."]]);
+
+        const char *sr = getenv("DM_SOTM_SPRINT_RS");
+        _sprintButton = sr && atoi(sr) ? B_RS : B_LS;
+        _crouchButton = _sprintButton == B_LS ? B_RS : B_LS;
+
+        if (_sotm)
+            LOG("front end: SOTM touch enabled; sprint=%s crouch=%s",
+                _sprintButton == B_LS ? "L3" : "R3",
+                _crouchButton == B_LS ? "L3" : "R3");
+
+        const char *lm = getenv("DM_TOUCH_LOOK");
+        _relativeLook = _sotm &&
+            (!lm || !strcmp(lm, "relative"));
+
+        _lookSens = look_env("DM_LOOK_SENS", 0.75, 0.05, 4.0);
+        _lookYRatio = look_env("DM_LOOK_Y_RATIO", 0.66, 0.1, 2.0);
+        _lookAntiDeadzone =
+            look_env("DM_LOOK_ANTIDEADZONE", 0.12, 0.0, 0.45);
+        _lookGrabScale =
+            look_env("DM_LOOK_GRAB_SCALE", 0.65, 0.1, 1.0);
+        _lookJitter =
+            look_env("DM_LOOK_JITTER", 0.05, 0.0, 2.0);
+
+        const char *fps = getenv("DM_FPS_TARGET");
+        int hz = fps && atoi(fps) == 30 ? 30 : 60;
+        _lookHz = look_env("DM_LOOK_HZ", hz, 30, 60) < 45 ? 30 : 60;
+
+        if (_relativeLook)
+            LOG("front end: relative look %d Hz sens %.2f Y %.2f dead %.2f grab %.2f",
+                _lookHz, _lookSens, _lookYRatio,
+                _lookAntiDeadzone, _lookGrabScale);
+
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
         if (!feedback || atoi(feedback)) {
             _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
@@ -181,11 +249,14 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
         static NSString *const names[B_N] = {@"A", @"B", @"X", @"Y", @"L3", @"R3", @"L", @"R", @"ZL", @"ZR", @"+", @"−"};
         for (int b = 0; b < B_N; b++) {
             _key[b] = shape(_controls);
-            if (names[b]) _label[b] = label(_key[b], names[b]);   // the D-pad arms carry no label
+            NSString *name = names[b];
+            if (_sotm && b == _sprintButton) name = @"RUN";
+            if (_sotm && b == _crouchButton) name = @"AG";
+            if (name) _label[b] = label(_key[b], name);   // the D-pad arms carry no label
         }
         _swap = shape(_controls); _swapLabel = label(_swap, @"");
         NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
-        int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
+        int l = saved ? (int)saved.integerValue : (_sotm ? 1 : DM_GAME_PAD_LAYOUT);
         if (l == 2 && dm_opmode() != 0) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
         _full = l == 1; _tap = l == 2;
         [self applyLayout];
@@ -227,15 +298,31 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
 - (CGPoint)stickHome { CGRect s = self.corner; return side(s, 0, K_STICK_X * self.u, CGRectGetMaxY(s) - K_PAD_Y * self.u); }   // the left stick's ring centre
 - (CGPoint)stickCentre:(int)i { return i ? _rCentre : self.stickHome; }
 - (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R : K_STICK_R) * self.u; }
-- (BOOL)inRightArea:(CGPoint)p { CGRect b = self.bounds; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
+- (BOOL)inRightArea:(CGPoint)p { CGRect b = self.bounds; return p.x >= CGRectGetMaxX(b) - b.size.width * (_sotm ? 0.45 : K_RSWIPE); }
 - (CGPoint)dpadCenter { CGRect s = self.corner; CGFloat u = self.u; return side(s, 0, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u); }
 - (CGFloat)dpadR { return K_DPAD_R * self.u; }
 static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
 static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
 - (CGPoint)dropCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
+    if (_sotm && _full && b == B_ZR)
+        return side(self.corner, 1, 65 * u,
+                    CGRectGetMaxY(self.corner) - 210 * u);
     return side(s, b == B_ZR || b == B_R, (z ? K_ZL_X : K_L_X) * u, CGRectGetMinY(s) + (z ? K_ZL_Y : K_L_Y) * u); }
-- (CGFloat)dropR:(int)b { return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.u; }
-- (CGPoint)clickCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; return side(s, b == B_RS, K_CLICK_X * u, CGRectGetMinY(s) + K_ZL_Y * u); }
+- (CGFloat)dropR:(int)b {
+    if (_sotm && _full && b == B_ZR) return 30 * self.u;
+    return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.u; }
+- (CGPoint)clickCenter:(int)b {
+    CGRect s = self.safe; CGFloat u = self.u;
+    if (_sotm && _full) {
+        s = self.corner;
+        if (b == _sprintButton)
+            return side(s, 0, 81 * u, CGRectGetMaxY(s) - 225 * u);
+        return side(s, 1, 218 * u, CGRectGetMaxY(s) - 82 * u);
+    }
+    return side(s, b == B_RS, K_CLICK_X * u,
+                CGRectGetMinY(s) + K_ZL_Y * u);
+}
+- (CGFloat)clickR { return (_sotm ? 26 : K_CLICK_R) * self.u; }
 - (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u, w = K_PILL_W * u, h = K_PILL_H * u;
     CGPoint c = CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? K_PILL_DX : -K_PILL_DX) * u, CGRectGetMinY(s) + K_PILL_Y * u);   // − on the left, + on the right
     return CGRectMake(c.x - w / 2, c.y - h / 2, w, h); }
@@ -247,7 +334,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
         if (fullOnly(b) && !_full) continue;
         BOOL hit = isDrop(b) ? dist(p, [self dropCenter:b]) <= [self dropR:b] * 1.35
-                 : isClick(b) ? dist(p, [self clickCenter:b]) <= K_CLICK_R * u * 1.35
+                 : isClick(b) ? dist(p, [self clickCenter:b]) <= self.clickR * 1.35
                  : CGRectContainsPoint(CGRectInset([self pillRect:b], -8 * u, -8 * u), p);
         if (hit) return b; }
     return -1;
@@ -275,21 +362,151 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     return CGPointMake(dx, dy);
 }
 
+// ---- Relative touch camera ----
+
+- (BOOL)relativeLookActive {
+    return _relativeLook && _full && !_tap && !_padOff;
+}
+
+- (void)lookStop {
+    [_lookLink invalidate];
+    _lookLink = nil;
+    _lookDelta = CGPointZero;
+    _lookRX = _lookRY = 0;
+    _lookLastTick = 0;
+}
+
+- (void)lookStart {
+    if (![self relativeLookActive] ||
+        !_stick[1] || _lookLink) return;
+
+    [self lookStop];
+
+    _lookLink = [CADisplayLink
+        displayLinkWithTarget:self
+        selector:@selector(lookTick:)];
+
+    _lookLink.preferredFrameRateRange =
+        CAFrameRateRangeMake(_lookHz, _lookHz, _lookHz);
+
+    [_lookLink addToRunLoop:NSRunLoop.mainRunLoop
+                   forMode:NSRunLoopCommonModes];
+}
+
+- (void)lookTick:(CADisplayLink *)link {
+    if (![self relativeLookActive] || !_stick[1]) {
+        [self lookStop];
+        [self recompute];
+        return;
+    }
+
+    double dt = _lookLastTick > 0 ?
+        link.timestamp - _lookLastTick : 1.0 / _lookHz;
+    _lookLastTick = link.timestamp;
+
+    CGPoint delta = _lookDelta;
+    _lookDelta = CGPointZero;
+
+    if (dt <= 0 || dt > 0.10)
+        delta = CGPointZero;
+
+    dt = fmax(1.0 / 120.0, fmin(0.05, dt));
+
+    double h = fmax(self.bounds.size.height, 1.0);
+    double scale = _lookSens;
+
+    if (_btnBits & (1ull << B_ZR))
+        scale *= _lookGrabScale;
+
+    int32_t rx = 0, ry = 0;
+
+    if (hypot(delta.x, delta.y) > _lookJitter) {
+        double x = delta.x * scale / (h * dt);
+        double y = -delta.y * scale * _lookYRatio / (h * dt);
+        double mag = hypot(x, y);
+
+        if (mag > 0.000001) {
+            double out = _lookAntiDeadzone +
+                (1.0 - _lookAntiDeadzone) * fmin(mag, 1.0);
+
+            rx = (int32_t)lrint(32767.0 * out * x / mag);
+            ry = (int32_t)lrint(32767.0 * out * y / mag);
+        }
+    }
+
+    if (rx == _lookRX && ry == _lookRY) return;
+
+    _lookRX = rx;
+    _lookRY = ry;
+
+    pthread_mutex_lock(&g_mu);
+    g_touch_rx = rx;
+    g_touch_ry = ry;
+    pthread_mutex_unlock(&g_mu);
+
+    publish();
+}
+
 // ---- Touch ----
 - (void)recompute {
     uint64_t face = 0; for (UITouch *t in _faceOf) face |= [_faceOf objectForKey:t].unsignedLongLongValue;
     uint64_t btn = 0, dpad = 0; BOOL swap = NO;
     for (UITouch *t in _owner) { uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff);
         if (c == C_BTN) btn |= 1ull << (v >> 8);
+        else if (c == C_GRAB) btn |= 1ull << B_ZR;
         else if (c == C_DPAD) dpad |= [self dpadAt:[t locationInView:self]];
         else if (c == C_SWAP) swap = YES; }
     int32_t ax[4] = {0};
     for (int i = 0; i < 2; i++) {
+        if (i == 1 && [self relativeLookActive]) {
+            ax[2] = _stick[1] ? _lookRX : 0;
+            ax[3] = _stick[1] ? _lookRY : 0;
+            continue;
+        }
         CGPoint o = [self knobOffset:i]; CGFloat R = [self stickR:i], d = hypot(o.x, o.y), dz = R * K_DEAD;
         if (d <= dz) continue;
         CGFloat m = fmin((d - dz) / (R * K_FULL - dz), 1) / d;   // outside the dead zone: 0 rising to full at the full-tilt radius
         ax[i * 2] = (int32_t)lrint(o.x * m * 32767); ax[i * 2 + 1] = (int32_t)lrint(-o.y * m * 32767);   // host: up is positive; rounded so full tilt is exactly 32767
     }
+    if (_sotm) {
+        BOOL usable = _full && !_tap && !_padOff && _stick[0];
+        BOOL crouch = (btn & (1ull << _crouchButton)) != 0;
+
+        if (!usable || ax[1] < 22937)
+            _sprintLockout = NO;
+        else if (crouch)
+            _sprintLockout = YES;
+
+        int threshold = _sprintActive ? 22937 : 27852;
+
+        BOOL forward = usable && !crouch && !_sprintLockout
+                       && ax[1] >= threshold;
+
+        if (!forward) {
+            _sprintActive = NO;
+            _sprintPending = NO;
+            ++_sprintGeneration;
+        } else if (!_sprintActive && !_sprintPending) {
+            _sprintPending = YES;
+            uint64_t generation = ++_sprintGeneration;
+            __weak DmGamepad *weakSelf = self;
+
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                dispatch_get_main_queue(), ^{
+                    DmGamepad *v = weakSelf;
+                    if (!v || !v->_sprintPending ||
+                        v->_sprintGeneration != generation) return;
+                    v->_sprintPending = NO;
+                    v->_sprintActive = YES;
+                    [v recompute];
+                });
+        }
+
+        if (_sprintActive)
+            btn |= 1ull << _sprintButton;
+    }
+
     BOOL changed = face != _faceBits || dpad != _dpadBits || btn != _btnBits || swap != _swapHeld;
     uint64_t pressed = (face | dpad | btn) & ~(_faceBits | _dpadBits | _btnBits);
     unsigned gripping = (_stick[0] ? 1u : 0) | (_stick[1] ? 2u : 0);
@@ -329,6 +546,12 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     for (UITouch *t in ts) {
         if (_padOff) { game |= [self gameBegin:t]; continue; }
         CGPoint p = [t locationInView:self]; int hit = _tap ? -1 : [self btnAt:p];
+        if (_sotm && _full && hit == B_ZR && !_stick[1]) {
+            [_owner setObject:@(C_GRAB | (1ull << 8)) forKey:t];
+            _stick[1] = t;
+            _stickNow[1] = _rCentre = p;
+            continue;
+        }
         if (hit >= 0) { [_owner setObject:@(C_BTN | (uint64_t)hit << 8) forKey:t]; continue; }
         if ([self inSwap:p]) { [_owner setObject:@(C_SWAP) forKey:t]; continue; }
         if (_tap) { game |= [self gameBegin:t]; continue; }
@@ -344,6 +567,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         else game |= [self gameBegin:t];
     }
     if (game) [self pushGame];
+    [self lookStart];
     [self recompute];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
@@ -351,7 +575,15 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
         if (c == C_FACE) [_faceOf setObject:@([self faceAt:p]) forKey:t];
-        else if (c == C_STICK) { _stickNow[v >> 8] = p;
+        else if (c == C_STICK || c == C_GRAB) {
+            if ((v >> 8) == 1 && [self relativeLookActive]) {
+                CGPoint prev = _stickNow[1];
+                _lookDelta.x += p.x - prev.x;
+                _lookDelta.y += p.y - prev.y;
+                _stickNow[1] = p;
+                continue;
+            }
+            _stickNow[v >> 8] = p;
             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
         else if (c == C_GAME) game = YES;
@@ -367,13 +599,14 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
         [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t]; for (int i = 0; i < 2; i++) if (t == _stick[i]) _stick[i] = nil;
     }
+    if (!_stick[1]) [self lookStop];
     if (game) [self pushGame];
     [self recompute];
     if (swap) [self nextLayout];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
+- (void)reset { [self lookStop]; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
 
 // ---- Shapes ----
 static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
@@ -417,7 +650,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
             BOOL right = b == B_ZR || b == B_R; CGPoint c = [self dropCenter:b];
             setPath(_key[b], dropPath(c, [self dropR:b], right ? -M_PI_4 : -3 * M_PI_4, 4 * u)); placeLabel(_label[b], c, 16 * u);   // tip toward the near top corner
         } else if (isClick(b)) {
-            CGPoint c = [self clickCenter:b]; setPath(_key[b], circlePath(c, K_CLICK_R * u)); placeLabel(_label[b], c, 13 * u);
+            CGPoint c = [self clickCenter:b]; setPath(_key[b], circlePath(c, self.clickR)); placeLabel(_label[b], c, 13 * u);
         } else {
             CGRect rc = [self pillRect:b];
             setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL)); placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 18 * u);

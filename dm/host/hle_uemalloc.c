@@ -30,6 +30,8 @@ static const struct { int nslot, malloc_, try_malloc, realloc_, try_realloc, fre
     [UE5_6] = { 32, 6, 7, 8, 9, 10, 13, 14, { 15, 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
 };
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; } k_ue[] = {
+    { "196339c0bade07c3b11aa8c2646d8183", "Secret of the Mimic 1.0.0", UE4_27, 0, 0x525cee8, 0xa5baf4 },
+
     // Octopath Traveler 0 1.0.5: the FMallocBinned3 object (main+0x68022c8, bss), its vtable (main+0x5b06f38, 26 slots), the cut constructor call (main+0x12e40, a nop after the rewrite)
     { "9fe60a212cff9b9a3656ab63d4f882e5", "Octopath Traveler 0 1.0.5", UE5, 0x68022c8, 0x5b06f38, 0x12e40 },
     // Octopath Traveler 0 1.0.1 (v0, the cartridge): the same nninitStartup and constructor (main+0x12e40 → main+0x9f480); the object at main+0x68082c8, its vtable (26 slots) at main+0x5b0cf68

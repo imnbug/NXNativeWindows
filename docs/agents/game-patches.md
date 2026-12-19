@@ -16,7 +16,7 @@ Every piece of code that runs for one game and not the others: the rewriter's pa
 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 2 | 0 | 0 | 0 | 0 | yes |
 | [Fire Emblem Engage](#fire-emblem-engage) | 1 | 0 | 0 | 0 | 0 | yes |
 | [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 12 | 0 | 0 | 0 | 0 | yes |
-| [Five Nights at Freddy's: Secret of the Mimic](#five-nights-at-freddys-secret-of-the-mimic) | 1 | 1 | 0 | 0 | 3 |  |
+| [Five Nights at Freddy's: Secret of the Mimic](#five-nights-at-freddys-secret-of-the-mimic) | 10 | 1 | 0 | 0 | 3 |  |
 | [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 3 | 0 | 0 | yes |
 | [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 0 | 0 | 1 |  |
 | [Mario + Rabbids Kingdom Battle](#mario--rabbids-kingdom-battle) | 6 | 0 | 0 | 0 | 0 | yes |
@@ -280,6 +280,15 @@ Every piece of code that runs for one game and not the others: the rewriter's pa
 
 - **1.0.0 `main`** `196339c0…` ([patches.py:4](../../dm/games/01000D60248D6000/patches.py#L4))
   - cut `+0xa5baf4`: Skip FMallocBinned3 constructor
+  - cut `+0x135a640`: SOTM nullable object guard
+  - cut `+0x135a644`: SOTM nullable object guard
+  - cut `+0x135a648`: SOTM nullable object guard
+  - cut `+0x135a64c`: SOTM nullable object guard
+  - cut `+0x135a650`: SOTM nullable object guard
+  - cut `+0x135a654`: SOTM nullable object guard
+  - cut `+0x135a658`: SOTM nullable object guard
+  - cut `+0x135a65c`: SOTM nullable object guard
+  - cut `+0x135a660`: SOTM nullable object guard
   - gate 21 at `+0xa5baf8`: Install host allocator in x19
   - host [hle_fpslock.c:70](../../dm/host/hle_fpslock.c#L70): engine frame limit set to fps_target: Unreal t.MaxFPS
   - host [hle_fpslock.c:71](../../dm/host/hle_fpslock.c#L71): engine frame limit set to fps_target: Unreal rhi.SyncInterval
